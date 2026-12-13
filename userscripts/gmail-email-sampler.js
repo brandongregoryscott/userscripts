@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Gmail: Email Sampler and Selectors
 // @namespace    https://github.com/brandongregoryscott/userscripts
-// @version      1.3.0
+// @version      1.5.0
 // @description  Sample visible Gmail messages, save reusable selectors, and select matching messages for review.
 // @match        https://mail.google.com/*
 // @noframes
@@ -16,6 +16,9 @@
 
   const LOG_PREFIX = "[gmail-email-sampler]";
   const STORAGE_KEY = "savedEmailSelectors";
+  const SAMPLE_CACHE_KEY = "sampledEmailCache";
+  const CACHE_ENABLED_KEY = "sampledEmailCacheEnabled";
+  const MAX_CACHED_MESSAGES = 5000;
   const ROW_SELECTOR = 'tr[role="row"], tr.zA';
   const SUBJECT_SELECTOR = "span[data-thread-id], .bog";
   const CHECKBOX_SELECTOR = '[role="checkbox"]';
@@ -42,12 +45,24 @@
       matches: isGitHubLinearBot,
     },
   ];
+  const TOPIC_RULES = [
+    { id: "signin-codes", label: "Sign-in and verification codes", pattern: /\b(sign[ -]?in code|login code|verification code|authentication code|one[ -]?time password|one[ -]?time code|\botp\b|security code to sign in)\b/ },
+    { id: "payroll", label: "Payslips and salary updates", pattern: /\b(pay ?slips?|pay ?stubs?|payroll|salary|wages?|earnings statement|compensation statement|direct deposit|pay advice)\b/ },
+    { id: "password-security", label: "Password and account security updates", pattern: /\b(password|passkey|security key|account security|security alert|sign[ -]?in alert|new device sign[ -]?in|two[ -]?factor|2fa|authentication method|recovery email|recovery phone)\b/ },
+    { id: "payments-receipts", label: "Payments, billing, and receipts", pattern: /\b(payment|paid|receipt|invoice|billing|bill due|transaction|charged|charge|purchase confirmation|order confirmation|subscription renewal|renewal receipt|bank statement|payment method)\b/ },
+    { id: "privacy-policy", label: "Privacy policy updates", pattern: /\b(privacy policy|privacy notice|data protection policy|personal data policy)\b/ },
+    { id: "terms-updates", label: "Terms and conditions updates", pattern: /\b(terms (?:and|&) conditions|terms of (?:service|use)|conditions of use|user agreement)\b/ },
+    { id: "shipping-delivery", label: "Shipping and delivery updates", pattern: /\b(shipped|shipping|shipment|out for delivery|delivery (?:update|date|attempt|exception)|track (?:your )?(?:order|package|parcel)|tracking number|package is on its way)\b/ },
+    { id: "promotions", label: "Promotions and marketing", pattern: /\b(unsubscribe|special offer|limited.time offer|sale ends|\b\d+% off\b|weekly newsletter|monthly newsletter)\b/ },
+  ];
 
   let savedSelectors = loadSavedSelectors();
 
   function main() {
     GM_registerMenuCommand("Sample Gmail messages across pages", openSampler);
     GM_registerMenuCommand("Select all email presets on this page", selectAllPresets);
+    GM_registerMenuCommand("Export cached email samples", exportSampleCache);
+    GM_registerMenuCommand("Clear cached email samples", clearSampleCache);
     document.addEventListener("keydown", handleKeyboardShortcut, true);
     for (const selector of BUILT_IN_SELECTORS) {
       GM_registerMenuCommand(`Select: ${selector.label}`, () => selectMatches(selector));
@@ -104,10 +119,27 @@
       makeButton("Random 50 pages", () => sampleRandomPages(panel, 50)),
     );
     panel.append(controls);
+    const cacheToggleLabel = document.createElement("label");
+    cacheToggleLabel.className = "ges-cache-toggle";
+    const cacheToggle = document.createElement("input");
+    cacheToggle.type = "checkbox";
+    cacheToggle.checked = GM_getValue(CACHE_ENABLED_KEY, false) === true;
+    cacheToggle.addEventListener("change", () => GM_setValue(CACHE_ENABLED_KEY, cacheToggle.checked));
+    cacheToggleLabel.append(cacheToggle, document.createTextNode(" Keep sampled subjects and senders in local Tampermonkey storage for export"));
+    panel.append(cacheToggleLabel);
+    const cacheActions = document.createElement("div");
+    cacheActions.className = "ges-cache-actions";
+    cacheActions.append(
+      makeButton("Export cached data", exportSampleCache),
+      makeButton("Clear cached data", clearSampleCache),
+    );
+    panel.append(cacheActions);
     const content = document.createElement("div");
     content.className = "ges-content";
     panel.append(content);
-    renderSample(panel, getVisibleRows().map(getMessageData), 1, "current page");
+    const currentPageMessages = getVisibleRows().map(getMessageData);
+    cacheSampleMessages(currentPageMessages);
+    renderSample(panel, currentPageMessages, 1, "current page");
     document.body.append(panel);
   }
 
@@ -176,6 +208,7 @@
         await waitForPageNumber(currentRoute.page, currentRoute.base, before);
       }
       buttons.forEach((button) => { button.disabled = false; });
+      cacheSampleMessages(messages);
       renderSample(panel, messages, sampledPages, description);
     }
   }
@@ -236,6 +269,7 @@
       }
       cancelButton.remove();
       buttons.forEach((button) => { button.disabled = false; });
+      cacheSampleMessages(messages);
       const description = complete
         ? `all ${pagesScanned} pages`
         : `partial scan: ${pagesScanned} of ${pagination.totalPages} pages`;
@@ -401,6 +435,7 @@
         await waitForPageNumber(startingRoute.page, startingRoute.base, before);
       }
       buttons.forEach((button) => { button.disabled = false; });
+      cacheSampleMessages(messages);
       renderSample(panel, messages, sampledPages, description);
       if (startingFingerprint !== pageFingerprint()) {
         console.warn(LOG_PREFIX, "Gmail may not have returned to the starting page after sampling.");
@@ -494,15 +529,7 @@
 
   function classifyMessage(message) {
     const text = `${message.subject} ${message.snippet}`.toLowerCase();
-    const topics = [
-      { id: "password-security", label: "Password and account security", pattern: /\b(password|passcode|verification code|verify your account|sign[- ]in alert|security alert|two[- ]factor|2fa|one[- ]time code)\b/ },
-      { id: "privacy-policy", label: "Privacy policy updates", pattern: /\b(privacy policy|privacy notice|data protection policy|personal data policy)\b/ },
-      { id: "terms-updates", label: "Terms and conditions updates", pattern: /\b(terms (?:and|&) conditions|terms of (?:service|use)|conditions of use|user agreement)\b/ },
-      { id: "shipping-delivery", label: "Shipping and delivery updates", pattern: /\b(shipped|shipping|shipment|out for delivery|delivery (?:update|date|attempt|exception)|track (?:your )?(?:order|package|parcel)|tracking number|package is on its way)\b/ },
-      { id: "order-receipts", label: "Order confirmations and receipts", pattern: /\b(order confirmation|thanks for your order|receipt for|payment receipt|invoice|order #[\w-]+)\b/ },
-      { id: "promotions", label: "Promotions and marketing", pattern: /\b(unsubscribe|special offer|limited.time offer|sale ends|\b\d+% off\b|weekly newsletter|monthly newsletter)\b/ },
-    ];
-    return topics.find(({ pattern }) => pattern.test(text)) ?? null;
+    return TOPIC_RULES.find(({ pattern }) => pattern.test(text)) ?? null;
   }
 
   function subjectTokens(subject) {
@@ -610,6 +637,68 @@
         (item.type === "fuzzy" && getFuzzyVariants(item.value).length > 0)
       ),
     ) : [];
+  }
+
+  function cacheSampleMessages(messages) {
+    if (GM_getValue(CACHE_ENABLED_KEY, false) !== true || messages.length === 0) return;
+    const previous = GM_getValue(SAMPLE_CACHE_KEY, []);
+    const cache = Array.isArray(previous) ? previous : [];
+    const entries = new Map(cache.map((item) => [cacheKey(item), item]));
+    for (const message of messages) {
+      const item = {
+        senderEmail: message.senderEmail.slice(0, 254),
+        senderName: message.senderName.slice(0, 100),
+        subject: message.subject.slice(0, 250),
+      };
+      if (item.subject === "") continue;
+      const key = cacheKey(item);
+      if (!entries.has(key)) entries.set(key, item);
+    }
+    const cached = [...entries.values()].slice(-MAX_CACHED_MESSAGES);
+    GM_setValue(SAMPLE_CACHE_KEY, cached);
+  }
+
+  function cacheKey(item) {
+    return `${item.senderEmail}\n${item.senderName}\n${item.subject}`.toLowerCase();
+  }
+
+  function exportSampleCache() {
+    const cached = GM_getValue(SAMPLE_CACHE_KEY, []);
+    if (!Array.isArray(cached) || cached.length === 0) {
+      alert("There are no cached samples to export. Enable local caching in the sampler and run a sample first.");
+      return;
+    }
+    const messages = cached.map((item) => ({
+      senderEmail: item.senderEmail,
+      senderName: item.senderName,
+      subject: item.subject,
+      snippet: "",
+    }));
+    const groups = groupMessages(messages).map((group) => ({
+      label: group.label,
+      count: group.count,
+      senderCount: group.senders.size,
+      examples: group.examples,
+    }));
+    const payload = {
+      generatedAt: new Date().toISOString(),
+      cachedUniqueMessages: cached.length,
+      instructions: "Suggest cross-sender categories for these email records using only sender and subject. Return concise categories with include phrases, exclude phrases, and a few matching examples. Separate sign-in codes, account security, payroll, payments/receipts, shipping, policy updates, and marketing when the data supports them. Do not infer or perform email actions.",
+      currentGroups: groups,
+      messages: cached,
+    };
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `gmail-email-samples-${new Date().toISOString().slice(0, 10)}.json`;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
+  function clearSampleCache() {
+    GM_setValue(SAMPLE_CACHE_KEY, []);
+    alert("Cleared cached email samples from Tampermonkey storage.");
   }
 
   function selectMatches(selector) {
@@ -729,6 +818,9 @@
       #${PANEL_ID} .ges-groups{display:grid;gap:8px}
       #${PANEL_ID} .ges-sample-controls{display:flex;flex-wrap:wrap;gap:8px;margin:12px 0}
       #${PANEL_ID} .ges-sample-controls button{cursor:pointer}
+      #${PANEL_ID} .ges-cache-toggle{display:flex;align-items:center;gap:6px;color:#5f6368;font-size:12px}
+      #${PANEL_ID} .ges-cache-actions{display:flex;gap:8px;margin:8px 0}
+      #${PANEL_ID} .ges-cache-actions button{cursor:pointer}
       #${PANEL_ID} .ges-group{border:1px solid #dadce0;border-radius:8px;padding:10px}
       #${PANEL_ID} .ges-details{overflow-wrap:anywhere;color:#5f6368;margin:3px 0}
       #${PANEL_ID} small{display:block;color:#80868b;overflow-wrap:anywhere}
