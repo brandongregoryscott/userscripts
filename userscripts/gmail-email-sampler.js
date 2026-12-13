@@ -46,13 +46,24 @@
     },
   ];
   const TOPIC_RULES = [
-    { id: "signin-codes", label: "Sign-in and verification codes", pattern: /\b(sign[ -]?in code|login code|verification code|authentication code|one[ -]?time password|one[ -]?time code|\botp\b|security code to sign in)\b/ },
+    { id: "signin-codes", label: "Sign-in and verification codes", pattern: /\b(sign[ -]?in code|login code|verification code|authentication code|one[ -]?time password|one[ -]?time code|\botp\b|security code(?: to sign in)?)\b/ },
     { id: "payroll", label: "Payslips and salary updates", pattern: /\b(pay ?slips?|pay ?stubs?|payroll|salary|wages?|earnings statement|compensation statement|direct deposit|pay advice)\b/ },
+    { id: "email-verification", label: "Email and account verification", pattern: /\b(?:verify|confirm|verification of) (?:(?:your|the) )?(?:email(?: address)?|account)\b|\bactivate (?:your )?account\b|\bemail address (?:is )?(?:confirmed|verified)\b/ },
     { id: "password-security", label: "Password and account security updates", pattern: /\b(password|passkey|security key|account security|security alert|sign[ -]?in alert|new device sign[ -]?in|two[ -]?factor|2fa|authentication method|recovery email|recovery phone)\b/ },
+    { id: "security-advisories", label: "Security advisories and vulnerabilities", pattern: /\b(security advisory|security advisories|vulnerabilit(?:y|ies)|dependency alert|dependabot|server patches? available|security update available)\b/ },
+    { id: "shipping-delivery", label: "Shipping and delivery updates", pattern: /\b(shipped|shipping|shipment|out for delivery|delivery (?:update|date|attempt|exception)|track (?:your )?(?:order|package|parcel)|tracking number|package is on its way|has been delivered|items? have arrived)\b/ },
+    { id: "orders", label: "Order and purchase updates", pattern: /\b(order|purchase) (?:#?\w+ )?(?:confirmed|confirmation|received|scheduled|details|has been placed)\b|\border\b.{0,60}\b(?:confirmed|confirmation|received|scheduled|details|placed)\b|\bthanks for shopping\b|\bcomplete your purchase\b|\byour order is confirmed\b/ },
+    { id: "subscriptions-renewals", label: "Subscription and renewal notices", pattern: /\b(subscription (?:cancelled|canceled|renewal|renewed|ended|expir\w*)|your subscription|domains? (?:will )?expire|domain renewal|renewal reminder)\b/ },
+    { id: "tax-filing", label: "Tax filing and refund updates", pattern: /\b(tax (?:return|refund|filing)|(?:federal|state) tax return|e[ -]?filing|tax documents? (?:are )?ready|return (?:accepted|received))\b/ },
+    { id: "financial-statements", label: "Financial and benefits statements", pattern: /\b(?:401\s?\(?k\)?|credit card|bank|investment|retirement|account) statement\b|\bstatement is (?:ready|available)\b|\bexplanation of benefits\b|\bbenefits statement\b/ },
     { id: "payments-receipts", label: "Payments, billing, and receipts", pattern: /\b(payment|paid|receipt|invoice|billing|bill due|transaction|charged|charge|purchase confirmation|order confirmation|subscription renewal|renewal receipt|bank statement|payment method)\b/ },
+    { id: "health-portal", label: "Health portal notifications", pattern: /\b(?:new message|new notification) in your .{1,50}[\w.-]*(?:health|patient|medical)[\w.-]*.{0,20}\b(?:account|portal)\b|\bpatient portal\b/ },
+    { id: "job-search", label: "Job applications and recruiting", pattern: /\b(?:thanks|thank you) for applying\b|\bapplication (?:update|status|received|for (?:the )?(?:role|position|job))\b|\binterview (?:availability|confirmation|with)\b|\bjob opportunity\b|\bsoftware engineer opportunity\b/ },
+    { id: "calendar-invitations", label: "Calendar invitations and event updates", pattern: /\b(?:invitation|updated invitation|canceled event|cancelled event|event invitation|calendar invitation)\b/ },
+    { id: "recurring-digests", label: "Recurring reports and digests", pattern: /\b(?:weekly|monthly|daily|quarterly) (?:recap|digest|summary|report|roundup)\b|\b(?:stats|statistics) for your\b|\byour (?:weekly|monthly) recap\b/ },
+    { id: "account-changes", label: "Account changes and deletion notices", pattern: /\baccount deletion\b|\b(?:email|password|phone|username) address change\b|\b(?:your )?email address has changed\b|\baccount (?:created|activated|closed)\b/ },
     { id: "privacy-policy", label: "Privacy policy updates", pattern: /\b(privacy policy|privacy notice|data protection policy|personal data policy)\b/ },
     { id: "terms-updates", label: "Terms and conditions updates", pattern: /\b(terms (?:and|&) conditions|terms of (?:service|use)|conditions of use|user agreement)\b/ },
-    { id: "shipping-delivery", label: "Shipping and delivery updates", pattern: /\b(shipped|shipping|shipment|out for delivery|delivery (?:update|date|attempt|exception)|track (?:your )?(?:order|package|parcel)|tracking number|package is on its way)\b/ },
     { id: "promotions", label: "Promotions and marketing", pattern: /\b(unsubscribe|special offer|limited.time offer|sale ends|\b\d+% off\b|weekly newsletter|monthly newsletter)\b/ },
   ];
 
@@ -533,9 +544,9 @@
   }
 
   function subjectTokens(subject) {
-    const ignored = new Set(["your", "you", "the", "for", "from", "with", "and", "this", "that", "has", "have", "was", "are", "our", "new", "update", "updated", "important", "please", "hi", "hello"]);
+    const ignored = new Set(["your", "you", "the", "for", "from", "with", "and", "this", "that", "has", "have", "was", "are", "our", "new", "update", "updated", "important", "please", "hi", "hello", "order", "confirmed", "confirmation", "notification", "reminder", "today", "tomorrow", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday", "january", "february", "march", "april", "june", "july", "august", "september", "october", "november", "december"]);
     return new Set(normalizeSubject(subject)
-      .replace(/\{(?:date|time|commit)\}/g, " ")
+      .replace(/\{(?:date|time|commit|number)\}/g, " ")
       .split(/[^a-z0-9]+/)
       .filter((token) => token.length > 2 && !ignored.has(token) && !/^\d+$/.test(token)));
   }
@@ -543,7 +554,13 @@
   function tokenSimilarity(first, second) {
     if (first.size === 0 || second.size === 0) return 0;
     const intersection = [...first].filter((token) => second.has(token)).length;
-    return intersection / (first.size + second.size - intersection);
+    if (intersection === 0) return 0;
+    // Let a short subject template match a longer variant, but require two
+    // shared terms unless the subjects reduce to the same single token.
+    if (Math.min(first.size, second.size) === 1) return first.size === second.size ? 1 : 0;
+    const jaccard = intersection / (first.size + second.size - intersection);
+    const containment = (intersection / Math.min(first.size, second.size)) * 0.72;
+    return Math.max(jaccard, containment);
   }
 
   function createGroupCard(group) {
@@ -791,6 +808,7 @@
     return subject
       .replace(/^\s*(?:re|fw|fwd):\s*/i, "")
       .replace(/\b\d{4}-\d{2}-\d{2}\b/g, "{date}")
+      .replace(/\b(?:#\s*)?\d{4,}\b/g, "{number}")
       .replace(/\b\d{1,2}:\d{2}(?::\d{2})?\b/g, "{time}")
       .replace(/\b[0-9a-f]{7,40}\b/gi, "{commit}")
       .replace(/\s+/g, " ")
