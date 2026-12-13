@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Gmail: Email Sampler and Selectors
 // @namespace    https://github.com/brandongregoryscott/userscripts
-// @version      1.2.0
+// @version      1.3.0
 // @description  Sample visible Gmail messages, save reusable selectors, and select matching messages for review.
 // @match        https://mail.google.com/*
 // @noframes
@@ -68,7 +68,7 @@
     const senderName = (sender?.getAttribute("name") ?? sender?.textContent ?? "").trim();
     const subject = (row.querySelector(SUBJECT_SELECTOR)?.textContent ?? "").trim();
     const snippet = (row.querySelector(SNIPPET_SELECTOR)?.textContent ?? "").trim();
-    return { row, senderEmail, senderName, subject, snippet };
+    return { senderEmail, senderName, subject, snippet };
   }
 
   function openSampler() {
@@ -98,6 +98,7 @@
       makeButton("Sample 10 pages", () => samplePages(panel, 10)),
       makeButton("Sample 25 pages", () => samplePages(panel, 25)),
       makeButton("Sample 50 pages", () => samplePages(panel, 50)),
+      makeButton("Scan all pages", () => scanAllPages(panel)),
       makeButton("Random 10 pages", () => sampleRandomPages(panel, 10)),
       makeButton("Random 25 pages", () => sampleRandomPages(panel, 25)),
       makeButton("Random 50 pages", () => sampleRandomPages(panel, 50)),
@@ -179,6 +180,69 @@
     }
   }
 
+  async function scanAllPages(panel) {
+    const pagination = getPaginationInfo();
+    if (!pagination) {
+      alert("Could not read Gmail's page range. Scanning all pages needs the visible 'start-end of total' count.");
+      return;
+    }
+
+    const startingRoute = getCurrentRoute();
+    const controls = panel.querySelector(".ges-sample-controls");
+    const buttons = [...controls.querySelectorAll("button")];
+    buttons.forEach((button) => { button.disabled = true; });
+    const content = panel.querySelector(".ges-content");
+    const status = document.createElement("p");
+    const messages = [];
+    let cancelled = false;
+    let complete = true;
+    let pagesScanned = 0;
+    const cancelButton = makeButton("Cancel scan", () => { cancelled = true; });
+    controls.append(cancelButton);
+    content.replaceChildren(status);
+
+    try {
+      for (let page = 1; page <= pagination.totalPages; page++) {
+        if (cancelled) {
+          complete = false;
+          break;
+        }
+        status.textContent = `Scanning page ${page} of ${pagination.totalPages} · ${messages.length} messages collected…`;
+        const currentRoute = getCurrentRoute();
+        if (currentRoute.base !== startingRoute.base || currentRoute.page !== page) {
+          const before = pageFingerprint();
+          window.location.hash = hashForPage(startingRoute.base, page);
+          if (!await waitForPageNumber(page, startingRoute.base, before)) {
+            console.warn(LOG_PREFIX, `Gmail did not load page ${page}; stopping the full scan.`);
+            complete = false;
+            break;
+          }
+        }
+        const rows = getVisibleRows();
+        if (rows.length === 0) {
+          console.warn(LOG_PREFIX, `Gmail page ${page} contained no visible message rows; stopping the full scan.`);
+          complete = false;
+          break;
+        }
+        messages.push(...rows.map(getMessageData));
+        pagesScanned++;
+      }
+    } finally {
+      const currentRoute = getCurrentRoute();
+      if (currentRoute.base !== startingRoute.base || currentRoute.page !== startingRoute.page) {
+        const before = pageFingerprint();
+        window.location.hash = startingRoute.hash;
+        await waitForPageNumber(startingRoute.page, startingRoute.base, before);
+      }
+      cancelButton.remove();
+      buttons.forEach((button) => { button.disabled = false; });
+      const description = complete
+        ? `all ${pagesScanned} pages`
+        : `partial scan: ${pagesScanned} of ${pagination.totalPages} pages`;
+      renderSample(panel, messages, pagesScanned, description);
+    }
+  }
+
   function chooseRandomPages(totalPages, count) {
     const pages = [...Array(totalPages).keys()].map((page) => page + 1);
     for (let index = pages.length - 1; index > 0; index--) {
@@ -198,7 +262,7 @@
     const total = Number(totalText.replaceAll(",", ""));
     const pageSize = end - start + 1;
     if (!Number.isFinite(total) || total < 1 || pageSize < 1) return null;
-    return { totalPages: Math.ceil(total / pageSize), pageSize, total };
+    return { totalPages: Math.ceil(total / pageSize), pageSize, total, start, end };
   }
 
   function getCurrentRoute() {
@@ -219,7 +283,10 @@
     for (let attempt = 0; attempt < 80; attempt++) {
       await new Promise((resolve) => setTimeout(resolve, 150));
       const route = getCurrentRoute();
-      if (route.page === page && route.base === base && pageFingerprint() !== previousFingerprint) return true;
+      const range = getPaginationInfo();
+      const rangeMatches = range && Math.ceil(range.start / range.pageSize) === page;
+      if (route.page === page && route.base === base &&
+          (pageFingerprint() !== previousFingerprint || rangeMatches)) return true;
     }
     return false;
   }
