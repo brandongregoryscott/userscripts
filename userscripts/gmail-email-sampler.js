@@ -1,0 +1,519 @@
+// ==UserScript==
+// @name         Gmail: Email Sampler and Selectors
+// @namespace    https://github.com/brandongregoryscott/userscripts
+// @version      1.0.0
+// @description  Sample visible Gmail messages, save reusable selectors, and select matching messages for review.
+// @match        https://mail.google.com/*
+// @noframes
+// @run-at       document-idle
+// @grant        GM_getValue
+// @grant        GM_setValue
+// @grant        GM_registerMenuCommand
+// ==/UserScript==
+
+(() => {
+  "use strict";
+
+  const LOG_PREFIX = "[gmail-email-sampler]";
+  const STORAGE_KEY = "savedEmailSelectors";
+  const ROW_SELECTOR = 'tr[role="row"], tr.zA';
+  const SUBJECT_SELECTOR = "span[data-thread-id], .bog";
+  const CHECKBOX_SELECTOR = '[role="checkbox"]';
+  const SENDER_SELECTOR = "[email]";
+  const SNIPPET_SELECTOR = ".y2";
+  const SELECT_MENU_ANCHOR = '[role="menuitem"][selector="unstarred"]';
+  const MENU_ITEM_ID = "gmail-email-sampler-selectors";
+  const PANEL_ID = "gmail-email-sampler-panel";
+  const STYLE_ID = "gmail-email-sampler-style";
+
+  // Add reusable built-in patterns here. Rules only select messages; they never
+  // archive, delete, or otherwise modify Gmail data.
+  const BUILT_IN_SELECTORS = [
+    {
+      id: "github-workflow-failures",
+      label: "GitHub workflow failures",
+      description: "GitHub notifications with a failed workflow subject",
+      matches: isGitHubWorkflowFailure,
+    },
+    {
+      id: "github-linear-bot-comments",
+      label: "GitHub Linear bot comments",
+      description: "Messages sent by linear[bot]@github.com",
+      matches: isGitHubLinearBot,
+    },
+  ];
+
+  let savedSelectors = loadSavedSelectors();
+
+  function main() {
+    GM_registerMenuCommand("Sample Gmail messages across pages", openSampler);
+    GM_registerMenuCommand("Select all email presets on this page", selectAllPresets);
+    for (const selector of BUILT_IN_SELECTORS) {
+      GM_registerMenuCommand(`Select: ${selector.label}`, () => selectMatches(selector));
+    }
+    new MutationObserver(injectSelectorMenu).observe(document.body, {
+      childList: true,
+      subtree: true,
+    });
+  }
+
+  function getVisibleRows() {
+    return [...document.querySelectorAll(ROW_SELECTOR)].filter(isVisible);
+  }
+
+  function getMessageData(row) {
+    const sender = row.querySelector(SENDER_SELECTOR);
+    const senderEmail = (sender?.getAttribute("email") ?? "").trim().toLowerCase();
+    const senderName = (sender?.getAttribute("name") ?? sender?.textContent ?? "").trim();
+    const subject = (row.querySelector(SUBJECT_SELECTOR)?.textContent ?? "").trim();
+    const snippet = (row.querySelector(SNIPPET_SELECTOR)?.textContent ?? "").trim();
+    return { row, senderEmail, senderName, subject, snippet };
+  }
+
+  function openSampler() {
+    document.getElementById(PANEL_ID)?.remove();
+    ensureStyles();
+
+    const panel = document.createElement("section");
+    panel.id = PANEL_ID;
+    panel.setAttribute("role", "dialog");
+    panel.setAttribute("aria-label", "Gmail email sampler");
+
+    const header = document.createElement("header");
+    const heading = document.createElement("strong");
+    heading.textContent = "Email sampler";
+    const closeButton = document.createElement("button");
+    closeButton.type = "button";
+    closeButton.setAttribute("aria-label", "Close");
+    closeButton.textContent = "×";
+    closeButton.addEventListener("click", () => panel.remove());
+    header.append(heading, closeButton);
+    panel.append(header);
+
+    const controls = document.createElement("div");
+    controls.className = "ges-sample-controls";
+    controls.append(
+      makeButton("Select all presets on this page", selectAllPresets),
+      makeButton("Sample 5 pages", () => samplePages(panel, 5)),
+      makeButton("Sample 10 pages", () => samplePages(panel, 10)),
+      makeButton("Random 5 (10-page window)", () => sampleRandomPages(panel, 5)),
+      makeButton("Random 10 (20-page window)", () => sampleRandomPages(panel, 10)),
+    );
+    panel.append(controls);
+    const content = document.createElement("div");
+    content.className = "ges-content";
+    panel.append(content);
+    renderSample(panel, getVisibleRows().map(getMessageData), 1, "current page");
+    document.body.append(panel);
+  }
+
+  function renderSample(panel, messages, pages, description) {
+    const content = panel.querySelector(".ges-content");
+    if (!content) return;
+    content.replaceChildren();
+    const intro = document.createElement("p");
+    intro.textContent = `Sampled ${messages.length} visible messages from ${description} (${pages} page${pages === 1 ? "" : "s"}). Groups can combine different senders when their subjects describe the same kind of email.`;
+    content.append(intro);
+    const groups = groupMessages(messages);
+    if (groups.length === 0) {
+      const empty = document.createElement("p");
+      empty.textContent = "No visible messages to sample. Open a Gmail message list and try again.";
+      content.append(empty);
+    } else {
+      const list = document.createElement("div");
+      list.className = "ges-groups";
+      for (const group of groups) list.append(createGroupCard(group));
+      content.append(list);
+    }
+    const footer = document.createElement("footer");
+    footer.textContent = "Random sampling chooses distinct pages from a window starting here and visits intervening pages to reach them. Sampling returns to where it started. Selectors only check messages; use Gmail’s toolbar to delete after reviewing.";
+    content.append(footer);
+  }
+
+  function sampleRandomPages(panel, count) {
+    const windowSize = count * 2;
+    const offsets = [...Array(windowSize - 1).keys()].map((offset) => offset + 1);
+    for (let index = offsets.length - 1; index > 0; index--) {
+      const swapIndex = Math.floor(Math.random() * (index + 1));
+      [offsets[index], offsets[swapIndex]] = [offsets[swapIndex], offsets[index]];
+    }
+    const chosenOffsets = [0, ...offsets.slice(0, count - 1)].sort((a, b) => a - b);
+    samplePages(panel, chosenOffsets, `random ${count} pages in a ${windowSize}-page window`);
+  }
+
+  async function samplePages(panel, offsetsOrCount, description = `${offsetsOrCount} consecutive pages`) {
+    const offsets = Array.isArray(offsetsOrCount)
+      ? offsetsOrCount
+      : [...Array(offsetsOrCount).keys()];
+    const wantedOffsets = new Set(offsets);
+    const finalOffset = Math.max(...offsets);
+    const buttons = panel.querySelectorAll(".ges-sample-controls button");
+    buttons.forEach((button) => { button.disabled = true; });
+    const content = panel.querySelector(".ges-content");
+    const status = document.createElement("p");
+    status.textContent = `Sampling ${description}… keep Gmail open.`;
+    content.replaceChildren(status);
+
+    const messages = [];
+    const startingFingerprint = pageFingerprint();
+    let sampledPages = 0;
+    let movedOlder = 0;
+    try {
+      for (let page = 0; page <= finalOffset; page++) {
+        const rows = getVisibleRows();
+        if (rows.length === 0) break;
+        if (wantedOffsets.has(page)) {
+          messages.push(...rows.map(getMessageData));
+          sampledPages++;
+        }
+        if (page === finalOffset) break;
+        const older = getPageButton("older");
+        if (!older || isDisabled(older)) {
+          if (sampledPages === 1) {
+            console.warn(LOG_PREFIX, "Could not find an enabled, visible Gmail Older page button.");
+          }
+          break;
+        }
+        const before = pageFingerprint();
+        activateGmailControl(older);
+        if (!await waitForPageChange(before)) {
+          console.warn(LOG_PREFIX, "Gmail did not change pages after activating its Older control; stopping the sample.", {
+            ariaLabel: older.getAttribute("aria-label"),
+            tooltip: older.getAttribute("data-tooltip"),
+            title: older.getAttribute("title"),
+            element: older,
+          });
+          break;
+        }
+        movedOlder++;
+      }
+    } finally {
+      for (let step = 0; step < movedOlder; step++) {
+        const newer = getPageButton("newer");
+        if (!newer || isDisabled(newer)) break;
+        const before = pageFingerprint();
+        activateGmailControl(newer);
+        if (!await waitForPageChange(before)) break;
+      }
+      buttons.forEach((button) => { button.disabled = false; });
+      renderSample(panel, messages, sampledPages, description);
+      if (startingFingerprint !== pageFingerprint()) {
+        console.warn(LOG_PREFIX, "Gmail may not have returned to the starting page after sampling.");
+      }
+    }
+  }
+
+  function getPageButton(direction) {
+    const labels = direction === "older" ? ["older", "next"] : ["newer", "previous"];
+    const candidates = [...document.querySelectorAll('button, [role="button"], [aria-label], [data-tooltip], [title]')]
+      .filter(isVisible);
+    candidates.sort((left, right) => Number(isInteractive(right)) - Number(isInteractive(left)));
+    return candidates.find((button) => {
+      const labelsToCheck = [
+        button.getAttribute("aria-label"),
+        button.getAttribute("data-tooltip"),
+        button.getAttribute("data-tooltip-label"),
+        button.getAttribute("title"),
+      ].filter(Boolean).map((label) => label.toLowerCase());
+      return labelsToCheck.some((candidate) => labels.some((label) => candidate.includes(label)));
+    });
+  }
+
+  function isInteractive(element) {
+    return element.matches("button, [role='button']");
+  }
+
+  function activateGmailControl(element) {
+    // Tampermonkey may run this in a different JS world from Gmail, so passing
+    // its Window as UIEventInit.view can fail the browser's Window conversion.
+    const options = { bubbles: true, cancelable: true };
+    element.dispatchEvent(new MouseEvent("mousedown", options));
+    element.dispatchEvent(new MouseEvent("mouseup", options));
+    element.dispatchEvent(new MouseEvent("click", options));
+  }
+
+  function isDisabled(button) {
+    return button.disabled || button.getAttribute("aria-disabled") === "true";
+  }
+
+  function pageFingerprint() {
+    return getVisibleRows().map((row) => {
+      const message = getMessageData(row);
+      return `${message.senderEmail}\n${message.subject}`;
+    }).join("\n");
+  }
+
+  async function waitForPageChange(previousFingerprint) {
+    for (let attempt = 0; attempt < 40; attempt++) {
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      if (pageFingerprint() !== previousFingerprint) return true;
+    }
+    return false;
+  }
+
+  function groupMessages(messages) {
+    const groups = new Map();
+    const fuzzyGroups = [];
+    for (const message of messages) {
+      const category = classifyMessage(message);
+      const tokens = subjectTokens(message.subject);
+      if (!message.subject && !message.senderEmail) continue;
+      let group;
+      if (category) {
+        const key = `category:${category.id}`;
+        group = groups.get(key) ?? createGroup(category.label, category.id, "category", []);
+        groups.set(key, group);
+      } else {
+        group = fuzzyGroups.find((candidate) => tokenSimilarity(candidate.tokens, tokens) >= 0.42);
+        if (!group) {
+          group = createGroup(truncate(normalizeSubject(message.subject) || "Other emails", 56), null, "fuzzy", tokens);
+          fuzzyGroups.push(group);
+        }
+      }
+      addToGroup(group, message);
+    }
+    return [...groups.values(), ...fuzzyGroups]
+      .sort((a, b) => b.count - a.count || a.label.localeCompare(b.label));
+  }
+
+  function createGroup(label, category, type, tokens) {
+    return { label, category, type, tokens, examples: [], senders: new Set(), count: 0 };
+  }
+
+  function addToGroup(group, message) {
+    group.count++;
+    if (message.senderEmail) group.senders.add(message.senderEmail);
+    const example = message.subject || message.snippet;
+    if (example && group.examples.length < 3 && !group.examples.includes(example)) group.examples.push(example);
+  }
+
+  function classifyMessage(message) {
+    const text = `${message.subject} ${message.snippet}`.toLowerCase();
+    const topics = [
+      { id: "password-security", label: "Password and account security", pattern: /\b(password|passcode|verification code|verify your account|sign[- ]in alert|security alert|two[- ]factor|2fa|one[- ]time code)\b/ },
+      { id: "privacy-policy", label: "Privacy policy updates", pattern: /\b(privacy policy|privacy notice|data protection policy|personal data policy)\b/ },
+      { id: "terms-updates", label: "Terms and conditions updates", pattern: /\b(terms (?:and|&) conditions|terms of (?:service|use)|conditions of use|user agreement)\b/ },
+      { id: "shipping-delivery", label: "Shipping and delivery updates", pattern: /\b(shipped|shipping|shipment|out for delivery|delivery (?:update|date|attempt|exception)|track (?:your )?(?:order|package|parcel)|tracking number|package is on its way)\b/ },
+      { id: "order-receipts", label: "Order confirmations and receipts", pattern: /\b(order confirmation|thanks for your order|receipt for|payment receipt|invoice|order #[\w-]+)\b/ },
+      { id: "promotions", label: "Promotions and marketing", pattern: /\b(unsubscribe|special offer|limited.time offer|sale ends|\b\d+% off\b|weekly newsletter|monthly newsletter)\b/ },
+    ];
+    return topics.find(({ pattern }) => pattern.test(text)) ?? null;
+  }
+
+  function subjectTokens(subject) {
+    const ignored = new Set(["your", "you", "the", "for", "from", "with", "and", "this", "that", "has", "have", "was", "are", "our", "new", "update", "updated", "important", "please", "hi", "hello"]);
+    return new Set(normalizeSubject(subject)
+      .replace(/\{(?:date|time|commit)\}/g, " ")
+      .split(/[^a-z0-9]+/)
+      .filter((token) => token.length > 2 && !ignored.has(token) && !/^\d+$/.test(token)));
+  }
+
+  function tokenSimilarity(first, second) {
+    if (first.size === 0 || second.size === 0) return 0;
+    const intersection = [...first].filter((token) => second.has(token)).length;
+    return intersection / (first.size + second.size - intersection);
+  }
+
+  function createGroupCard(group) {
+    const card = document.createElement("article");
+    card.className = "ges-group";
+    const title = document.createElement("strong");
+    title.textContent = `${group.label} · ${group.count} message${group.count === 1 ? "" : "s"}`;
+    const details = document.createElement("div");
+    details.className = "ges-details";
+    details.textContent = `${group.senders.size} sender${group.senders.size === 1 ? "" : "s"}`;
+    const example = document.createElement("small");
+    example.textContent = group.examples.join(" / ");
+    card.append(title, details, example);
+
+    const actions = document.createElement("div");
+    actions.className = "ges-actions";
+    const select = makeButton("Select group on this page", () => selectMatches(createGroupSelector(group)));
+    actions.append(select);
+    if (group.type === "category") {
+      actions.append(makeButton("Save topic selector", () => saveSelector({
+        id: `category-${group.category}`,
+        label: group.label,
+        type: "category",
+        value: group.category,
+      })));
+    } else {
+      actions.append(makeButton("Save fuzzy selector", () => saveSelector({
+        id: `fuzzy-${slug(group.label)}`,
+        label: `Similar to: ${group.label}`,
+        type: "fuzzy",
+        value: [...group.tokens],
+      })));
+    }
+    card.append(actions);
+    return card;
+  }
+
+  function createGroupSelector(group) {
+    return {
+      label: group.label,
+      matches: group.type === "category"
+        ? (row) => classifyMessage(getMessageData(row))?.id === group.category
+        : (row) => tokenSimilarity(group.tokens, subjectTokens(getMessageData(row).subject)) >= 0.42,
+    };
+  }
+
+  function saveSelector(selector) {
+    const existing = savedSelectors.findIndex((item) => item.id === selector.id);
+    if (existing >= 0) savedSelectors[existing] = selector;
+    else savedSelectors.push(selector);
+    GM_setValue(STORAGE_KEY, savedSelectors);
+    alert(`Saved selector: ${selector.label}`);
+    injectSelectorMenu();
+  }
+
+  function loadSavedSelectors() {
+    const value = GM_getValue(STORAGE_KEY, []);
+    return Array.isArray(value) ? value.filter((item) =>
+      item && typeof item.id === "string" && typeof item.label === "string" && (
+        (["sender", "subject", "category"].includes(item.type) && typeof item.value === "string") ||
+        (item.type === "fuzzy" && Array.isArray(item.value) && item.value.every((token) => typeof token === "string"))
+      ),
+    ) : [];
+  }
+
+  function selectMatches(selector) {
+    let candidates = 0;
+    let selected = 0;
+    for (const row of getVisibleRows()) {
+      if (!selector.matches(row)) continue;
+      candidates++;
+      if (selectRow(row)) selected++;
+    }
+    console.info(LOG_PREFIX, `Selected ${selected} of ${candidates} ${selector.label} messages`);
+  }
+
+  function selectAllPresets() {
+    const selectors = getAllSelectors();
+    selectMatches({
+      label: "all preset matches",
+      matches: (row) => selectors.some((selector) => selector.matches(row)),
+    });
+  }
+
+  function selectRow(row) {
+    const checkbox = row.querySelector(CHECKBOX_SELECTOR);
+    if (!checkbox) return false;
+    if (checkbox.getAttribute("aria-checked") !== "true") checkbox.click();
+    return checkbox.getAttribute("aria-checked") === "true";
+  }
+
+  function injectSelectorMenu() {
+    const anchor = document.querySelector(SELECT_MENU_ANCHOR);
+    if (!anchor) return;
+    const all = [
+      {
+        id: "all-presets",
+        label: "Select all email presets",
+        matches: (row) => getAllSelectors().some((selector) => selector.matches(row)),
+      },
+      ...getAllSelectors(),
+    ];
+    let previous = anchor;
+    for (const selector of all) {
+      const id = `${MENU_ITEM_ID}-${slug(selector.id)}`;
+      if (document.getElementById(id)) continue;
+      const menuItem = anchor.cloneNode(true);
+      menuItem.id = id;
+      menuItem.removeAttribute("selector");
+      setMenuLabel(menuItem, selector.label);
+      menuItem.addEventListener("mouseup", (event) => {
+        event.stopPropagation();
+        closeMenus();
+        selectMatches(selector);
+      });
+      previous.after(menuItem);
+      previous = menuItem;
+    }
+  }
+
+  function getAllSelectors() {
+    return [
+      ...BUILT_IN_SELECTORS,
+      ...savedSelectors.map((saved) => ({
+        id: saved.id,
+        ...saved,
+        matches: (row) => {
+          const message = getMessageData(row);
+          if (saved.type === "sender") return message.senderEmail === saved.value;
+          if (saved.type === "category") return classifyMessage(message)?.id === saved.value;
+          if (saved.type === "fuzzy") return tokenSimilarity(new Set(saved.value), subjectTokens(message.subject)) >= 0.42;
+          return normalizeSubject(message.subject) === saved.value;
+        },
+      })),
+    ];
+  }
+
+  function isGitHubWorkflowFailure(row) {
+    const sender = row.querySelector('[email$="@github.com"]');
+    const subject = row.querySelector(SUBJECT_SELECTOR)?.textContent ?? "";
+    return Boolean(sender) && /\[[\w.-]+\/[\w.-]+\]\s+(?:PR )?run failed:/i.test(subject);
+  }
+
+  function isGitHubLinearBot(row) {
+    return row.querySelector('[email$="@github.com"][name="linear[bot]"]') !== null;
+  }
+
+  function normalizeSubject(subject) {
+    return subject
+      .replace(/^\s*(?:re|fw|fwd):\s*/i, "")
+      .replace(/\b\d{4}-\d{2}-\d{2}\b/g, "{date}")
+      .replace(/\b\d{1,2}:\d{2}(?::\d{2})?\b/g, "{time}")
+      .replace(/\b[0-9a-f]{7,40}\b/gi, "{commit}")
+      .replace(/\s+/g, " ")
+      .trim()
+      .toLowerCase();
+  }
+
+  function makeButton(label, onClick) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = label;
+    button.addEventListener("click", onClick);
+    return button;
+  }
+
+  function ensureStyles() {
+    if (document.getElementById(STYLE_ID)) return;
+    const style = document.createElement("style");
+    style.id = STYLE_ID;
+    style.textContent = `
+      #${PANEL_ID}{position:fixed;z-index:2147483647;right:24px;top:72px;width:min(520px,calc(100vw - 32px));max-height:calc(100vh - 96px);overflow:auto;background:#fff;color:#202124;border:1px solid #dadce0;border-radius:10px;box-shadow:0 6px 24px #0004;font:14px/1.45 Arial,sans-serif;padding:16px}
+      #${PANEL_ID} header{display:flex;align-items:center;justify-content:space-between;font-size:18px}
+      #${PANEL_ID} header button{font-size:22px;border:0;background:none;cursor:pointer}
+      #${PANEL_ID} footer{border-top:1px solid #eee;margin-top:12px;padding-top:10px;color:#5f6368;font-size:12px}
+      #${PANEL_ID} .ges-groups{display:grid;gap:8px}
+      #${PANEL_ID} .ges-sample-controls{display:flex;gap:8px;margin:12px 0}
+      #${PANEL_ID} .ges-sample-controls button{cursor:pointer}
+      #${PANEL_ID} .ges-group{border:1px solid #dadce0;border-radius:8px;padding:10px}
+      #${PANEL_ID} .ges-details{overflow-wrap:anywhere;color:#5f6368;margin:3px 0}
+      #${PANEL_ID} small{display:block;color:#80868b;overflow-wrap:anywhere}
+      #${PANEL_ID} .ges-actions{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
+      #${PANEL_ID} .ges-actions button{cursor:pointer;border:1px solid #dadce0;border-radius:5px;background:#f8f9fa;padding:5px 8px}
+    `;
+    document.head.append(style);
+  }
+
+  function setMenuLabel(element, label) {
+    const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      if (node.nodeValue.trim()) { node.nodeValue = label; return; }
+    }
+    element.textContent = label;
+  }
+
+  function closeMenus() {
+    document.body.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true }));
+  }
+
+  function isVisible(element) { return element.getClientRects().length > 0; }
+  function slug(value) { return value.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 72); }
+  function truncate(value, length) { return value.length > length ? `${value.slice(0, length - 1)}…` : value; }
+
+  main();
+})();
