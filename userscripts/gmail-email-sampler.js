@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Gmail: Email Sampler and Selectors
 // @namespace    https://github.com/brandongregoryscott/userscripts
-// @version      1.1.0
+// @version      1.2.0
 // @description  Sample visible Gmail messages, save reusable selectors, and select matching messages for review.
 // @match        https://mail.google.com/*
 // @noframes
@@ -129,7 +129,7 @@
       content.append(list);
     }
     const footer = document.createElement("footer");
-    footer.textContent = "Random sampling jumps to distinct page numbers across this Gmail view using its URL, then returns to where it started. Selectors only check messages; use Gmail’s toolbar to delete after reviewing.";
+    footer.textContent = "Random sampling jumps to distinct page numbers across this Gmail view using its URL, then returns to where it started. Shortcuts: Alt+Shift+S selects all presets, Alt+Shift+D deletes already-selected messages, and Alt+Shift+N opens the next older page. Selectors only check messages; review before deleting.";
     content.append(footer);
   }
 
@@ -229,11 +229,55 @@
     const isEditing = target instanceof Element && (
       target.isContentEditable || target.matches("input, textarea, select")
     );
-    if (event.altKey && event.shiftKey && !event.ctrlKey && !event.metaKey &&
-        event.code === "KeyS" && !isEditing && !event.defaultPrevented) {
-      event.preventDefault();
-      event.stopPropagation();
-      selectAllPresets();
+    if (!event.altKey || !event.shiftKey || event.ctrlKey || event.metaKey || isEditing || event.defaultPrevented) return;
+    const actions = {
+      KeyS: selectAllPresets,
+      KeyD: deleteSelectedMessages,
+      KeyN: goToNextPage,
+    };
+    const action = actions[event.code];
+    if (!action) return;
+    event.preventDefault();
+    event.stopPropagation();
+    action();
+  }
+
+  function deleteSelectedMessages() {
+    const hasSelectedMessage = getVisibleRows().some((row) =>
+      row.querySelector(CHECKBOX_SELECTOR)?.getAttribute("aria-checked") === "true",
+    );
+    if (!hasSelectedMessage) {
+      console.info(LOG_PREFIX, "Delete shortcut ignored because no visible messages are selected.");
+      return;
+    }
+
+    const deleteControl = [...document.querySelectorAll('button, [role="button"]')]
+      .filter(isVisible)
+      .find((control) => {
+        const labels = [
+          control.getAttribute("aria-label"),
+          control.getAttribute("data-tooltip"),
+          control.getAttribute("data-tooltip-label"),
+          control.getAttribute("title"),
+        ].filter(Boolean).map((label) => label.trim().toLowerCase());
+        return labels.some((label) => label === "delete" || label.startsWith("delete "));
+      });
+    if (!deleteControl || isDisabled(deleteControl)) {
+      console.warn(LOG_PREFIX, "Delete shortcut could not find an enabled Gmail Delete control.");
+      return;
+    }
+    activateGmailControl(deleteControl);
+  }
+
+  async function goToNextPage() {
+    const current = getCurrentRoute();
+    const pagination = getPaginationInfo();
+    const nextPage = current.page + 1;
+    if (pagination && nextPage > pagination.totalPages) return;
+    const before = pageFingerprint();
+    window.location.hash = hashForPage(current.base, nextPage);
+    if (!await waitForPageNumber(nextPage, current.base, before)) {
+      console.warn(LOG_PREFIX, `Keyboard shortcut could not load Gmail page ${nextPage}.`);
     }
   }
 

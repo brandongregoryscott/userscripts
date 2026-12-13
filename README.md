@@ -10,6 +10,6 @@ Groups can combine senders based on common topics such as password/security emai
 
 For inbox cleanup, **Select all email presets** applies every built-in and saved selector to the currently visible page in one pass. A message matching multiple presets is only checked once. The same action is available from the sampler panel, Tampermonkey menu, and Gmail's select dropdown.
 
-The keyboard shortcut **Alt+Shift+S** (Option+Shift+S on macOS) runs **Select all email presets** on the visible page. It is ignored while typing in a text field or editable region.
+Keyboard shortcuts (Option+Shift on macOS) are **S** to select all presets on the visible page, **D** to activate Gmail's Delete action for already-selected visible messages, and **N** to open the next older page. Delete does not select messages; it only acts when a visible message is already checked. Shortcuts are ignored while typing in a text field or editable region.
 
 
