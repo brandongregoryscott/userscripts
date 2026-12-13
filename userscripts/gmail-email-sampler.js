@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Gmail: Email Sampler and Selectors
 // @namespace    https://github.com/brandongregoryscott/userscripts
-// @version      1.0.0
+// @version      1.1.0
 // @description  Sample visible Gmail messages, save reusable selectors, and select matching messages for review.
 // @match        https://mail.google.com/*
 // @noframes
@@ -48,6 +48,7 @@
   function main() {
     GM_registerMenuCommand("Sample Gmail messages across pages", openSampler);
     GM_registerMenuCommand("Select all email presets on this page", selectAllPresets);
+    document.addEventListener("keydown", handleKeyboardShortcut, true);
     for (const selector of BUILT_IN_SELECTORS) {
       GM_registerMenuCommand(`Select: ${selector.label}`, () => selectMatches(selector));
     }
@@ -93,11 +94,13 @@
     const controls = document.createElement("div");
     controls.className = "ges-sample-controls";
     controls.append(
-      makeButton("Select all presets on this page", selectAllPresets),
-      makeButton("Sample 5 pages", () => samplePages(panel, 5)),
+      makeButton("Select all presets (⌥⇧S)", selectAllPresets),
       makeButton("Sample 10 pages", () => samplePages(panel, 10)),
-      makeButton("Random 5 (10-page window)", () => sampleRandomPages(panel, 5)),
-      makeButton("Random 10 (20-page window)", () => sampleRandomPages(panel, 10)),
+      makeButton("Sample 25 pages", () => samplePages(panel, 25)),
+      makeButton("Sample 50 pages", () => samplePages(panel, 50)),
+      makeButton("Random 10 pages", () => sampleRandomPages(panel, 10)),
+      makeButton("Random 25 pages", () => sampleRandomPages(panel, 25)),
+      makeButton("Random 50 pages", () => sampleRandomPages(panel, 50)),
     );
     panel.append(controls);
     const content = document.createElement("div");
@@ -126,19 +129,112 @@
       content.append(list);
     }
     const footer = document.createElement("footer");
-    footer.textContent = "Random sampling chooses distinct pages from a window starting here and visits intervening pages to reach them. Sampling returns to where it started. Selectors only check messages; use Gmail’s toolbar to delete after reviewing.";
+    footer.textContent = "Random sampling jumps to distinct page numbers across this Gmail view using its URL, then returns to where it started. Selectors only check messages; use Gmail’s toolbar to delete after reviewing.";
     content.append(footer);
   }
 
-  function sampleRandomPages(panel, count) {
-    const windowSize = count * 2;
-    const offsets = [...Array(windowSize - 1).keys()].map((offset) => offset + 1);
-    for (let index = offsets.length - 1; index > 0; index--) {
-      const swapIndex = Math.floor(Math.random() * (index + 1));
-      [offsets[index], offsets[swapIndex]] = [offsets[swapIndex], offsets[index]];
+  async function sampleRandomPages(panel, requestedCount) {
+    const pagination = getPaginationInfo();
+    if (!pagination) {
+      alert("Could not read Gmail's page range. Random sampling needs the visible 'start-end of total' count.");
+      return;
     }
-    const chosenOffsets = [0, ...offsets.slice(0, count - 1)].sort((a, b) => a - b);
-    samplePages(panel, chosenOffsets, `random ${count} pages in a ${windowSize}-page window`);
+    const currentRoute = getCurrentRoute();
+    const pageCount = Math.min(requestedCount, pagination.totalPages);
+    const pages = chooseRandomPages(pagination.totalPages, pageCount);
+    const description = `${pages.length} random page${pages.length === 1 ? "" : "s"} across ${pagination.totalPages} pages`;
+    const buttons = panel.querySelectorAll(".ges-sample-controls button");
+    buttons.forEach((button) => { button.disabled = true; });
+    const content = panel.querySelector(".ges-content");
+    const status = document.createElement("p");
+    status.textContent = `Sampling ${description}… keep Gmail open.`;
+    content.replaceChildren(status);
+
+    const messages = [];
+    let sampledPages = 0;
+    try {
+      for (const page of pages) {
+        if (getCurrentRoute().page !== page || getCurrentRoute().base !== currentRoute.base) {
+          const before = pageFingerprint();
+          window.location.hash = hashForPage(currentRoute.base, page);
+          if (!await waitForPageNumber(page, currentRoute.base, before)) {
+            console.warn(LOG_PREFIX, `Gmail did not load page ${page}; ending random sample.`);
+            break;
+          }
+        }
+        const rows = getVisibleRows();
+        if (rows.length === 0) break;
+        messages.push(...rows.map(getMessageData));
+        sampledPages++;
+      }
+    } finally {
+      const route = getCurrentRoute();
+      if (route.base !== currentRoute.base || route.page !== currentRoute.page) {
+        const before = pageFingerprint();
+        window.location.hash = currentRoute.hash;
+        await waitForPageNumber(currentRoute.page, currentRoute.base, before);
+      }
+      buttons.forEach((button) => { button.disabled = false; });
+      renderSample(panel, messages, sampledPages, description);
+    }
+  }
+
+  function chooseRandomPages(totalPages, count) {
+    const pages = [...Array(totalPages).keys()].map((page) => page + 1);
+    for (let index = pages.length - 1; index > 0; index--) {
+      const swapIndex = Math.floor(Math.random() * (index + 1));
+      [pages[index], pages[swapIndex]] = [pages[swapIndex], pages[index]];
+    }
+    return pages.slice(0, count).sort((a, b) => a - b);
+  }
+
+  function getPaginationInfo() {
+    const text = document.body.innerText;
+    const match = text.match(/\b([\d,]+)\s*[-–]\s*([\d,]+)\s+of\s+([\d,]+)\b/i);
+    if (!match) return null;
+    const [, startText, endText, totalText] = match;
+    const start = Number(startText.replaceAll(",", ""));
+    const end = Number(endText.replaceAll(",", ""));
+    const total = Number(totalText.replaceAll(",", ""));
+    const pageSize = end - start + 1;
+    if (!Number.isFinite(total) || total < 1 || pageSize < 1) return null;
+    return { totalPages: Math.ceil(total / pageSize), pageSize, total };
+  }
+
+  function getCurrentRoute() {
+    const hash = window.location.hash.slice(1) || "inbox";
+    const match = hash.match(/^(.*?)(?:\/p(\d+))?$/);
+    return {
+      hash,
+      base: match?.[1] || "inbox",
+      page: Number(match?.[2] ?? 1),
+    };
+  }
+
+  function hashForPage(base, page) {
+    return `#${base}${page === 1 ? "" : `/p${page}`}`;
+  }
+
+  async function waitForPageNumber(page, base, previousFingerprint) {
+    for (let attempt = 0; attempt < 80; attempt++) {
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      const route = getCurrentRoute();
+      if (route.page === page && route.base === base && pageFingerprint() !== previousFingerprint) return true;
+    }
+    return false;
+  }
+
+  function handleKeyboardShortcut(event) {
+    const target = event.target;
+    const isEditing = target instanceof Element && (
+      target.isContentEditable || target.matches("input, textarea, select")
+    );
+    if (event.altKey && event.shiftKey && !event.ctrlKey && !event.metaKey &&
+        event.code === "KeyS" && !isEditing && !event.defaultPrevented) {
+      event.preventDefault();
+      event.stopPropagation();
+      selectAllPresets();
+    }
   }
 
   async function samplePages(panel, offsetsOrCount, description = `${offsetsOrCount} consecutive pages`) {
@@ -155,9 +251,9 @@
     content.replaceChildren(status);
 
     const messages = [];
+    const startingRoute = getCurrentRoute();
     const startingFingerprint = pageFingerprint();
     let sampledPages = 0;
-    let movedOlder = 0;
     try {
       for (let page = 0; page <= finalOffset; page++) {
         const rows = getVisibleRows();
@@ -185,15 +281,13 @@
           });
           break;
         }
-        movedOlder++;
       }
     } finally {
-      for (let step = 0; step < movedOlder; step++) {
-        const newer = getPageButton("newer");
-        if (!newer || isDisabled(newer)) break;
+      const currentRoute = getCurrentRoute();
+      if (currentRoute.base !== startingRoute.base || currentRoute.page !== startingRoute.page) {
         const before = pageFingerprint();
-        activateGmailControl(newer);
-        if (!await waitForPageChange(before)) break;
+        window.location.hash = startingRoute.hash;
+        await waitForPageNumber(startingRoute.page, startingRoute.base, before);
       }
       buttons.forEach((button) => { button.disabled = false; });
       renderSample(panel, messages, sampledPages, description);
@@ -342,7 +436,7 @@
         id: `fuzzy-${slug(group.label)}`,
         label: `Similar to: ${group.label}`,
         type: "fuzzy",
-        value: [...group.tokens],
+        value: [...group.tokens].sort(),
       })));
     }
     card.append(actions);
@@ -360,11 +454,41 @@
 
   function saveSelector(selector) {
     const existing = savedSelectors.findIndex((item) => item.id === selector.id);
-    if (existing >= 0) savedSelectors[existing] = selector;
-    else savedSelectors.push(selector);
+    let message = `Saved selector: ${selector.label}`;
+    if (selector.type === "fuzzy") {
+      const variants = existing >= 0 && savedSelectors[existing].type === "fuzzy"
+        ? getFuzzyVariants(savedSelectors[existing].value)
+        : [];
+      const newPattern = [...new Set(selector.value)].sort();
+      if (variants.some((pattern) => sameTokens([...pattern].sort(), newPattern))) {
+        message = `That subject pattern is already saved in ${selector.label}`;
+      } else {
+        variants.push(newPattern);
+        savedSelectors[existing >= 0 ? existing : savedSelectors.length] = {
+          ...selector,
+          value: variants,
+        };
+        message = `Added pattern ${variants.length} to ${selector.label}`;
+      }
+    } else if (existing >= 0) {
+      savedSelectors[existing] = selector;
+    } else {
+      savedSelectors.push(selector);
+    }
     GM_setValue(STORAGE_KEY, savedSelectors);
-    alert(`Saved selector: ${selector.label}`);
+    alert(message);
     injectSelectorMenu();
+  }
+
+  function getFuzzyVariants(value) {
+    if (!Array.isArray(value)) return [];
+    return value.length > 0 && value.every((token) => typeof token === "string")
+      ? [value]
+      : value.filter((variant) => Array.isArray(variant) && variant.every((token) => typeof token === "string"));
+  }
+
+  function sameTokens(first, second) {
+    return first.length === second.length && first.every((token, index) => token === second[index]);
   }
 
   function loadSavedSelectors() {
@@ -372,7 +496,7 @@
     return Array.isArray(value) ? value.filter((item) =>
       item && typeof item.id === "string" && typeof item.label === "string" && (
         (["sender", "subject", "category"].includes(item.type) && typeof item.value === "string") ||
-        (item.type === "fuzzy" && Array.isArray(item.value) && item.value.every((token) => typeof token === "string"))
+        (item.type === "fuzzy" && getFuzzyVariants(item.value).length > 0)
       ),
     ) : [];
   }
@@ -442,7 +566,11 @@
           const message = getMessageData(row);
           if (saved.type === "sender") return message.senderEmail === saved.value;
           if (saved.type === "category") return classifyMessage(message)?.id === saved.value;
-          if (saved.type === "fuzzy") return tokenSimilarity(new Set(saved.value), subjectTokens(message.subject)) >= 0.42;
+          if (saved.type === "fuzzy") {
+            const tokens = subjectTokens(message.subject);
+            return getFuzzyVariants(saved.value)
+              .some((pattern) => tokenSimilarity(new Set(pattern), tokens) >= 0.42);
+          }
           return normalizeSubject(message.subject) === saved.value;
         },
       })),
@@ -488,7 +616,7 @@
       #${PANEL_ID} header button{font-size:22px;border:0;background:none;cursor:pointer}
       #${PANEL_ID} footer{border-top:1px solid #eee;margin-top:12px;padding-top:10px;color:#5f6368;font-size:12px}
       #${PANEL_ID} .ges-groups{display:grid;gap:8px}
-      #${PANEL_ID} .ges-sample-controls{display:flex;gap:8px;margin:12px 0}
+      #${PANEL_ID} .ges-sample-controls{display:flex;flex-wrap:wrap;gap:8px;margin:12px 0}
       #${PANEL_ID} .ges-sample-controls button{cursor:pointer}
       #${PANEL_ID} .ges-group{border:1px solid #dadce0;border-radius:8px;padding:10px}
       #${PANEL_ID} .ges-details{overflow-wrap:anywhere;color:#5f6368;margin:3px 0}
